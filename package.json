@@ -13,7 +13,7 @@
     "vite": "^8.4.0"
   },
   "dependencies": {
-    "@types/jquery": "^3.5.32",
-    "jquery": "^3.7.1"
+    "@types/jquery": "^4.0.1",
+    "jquery": "^4.1.0"
   }
 }
