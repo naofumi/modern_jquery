@@ -1,21 +1,113 @@
 name: Dependabot auto-merge
 
+# This repo has no ruleset or branch protection with required status checks.
+# Native `gh pr merge --auto` would merge as soon as it is enabled, before CI
+# finishes. Wait for the CI workflow to succeed on a Dependabot branch, then
+# squash-merge (matches existing Dependabot history on main). Also runs on
+# push to main and workflow_dispatch to catch open green Dependabot PRs.
+# Non-Dependabot pull requests are never merged.
+
 on:
-  pull_request_target:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+  push:
     branches: [main]
-    types: [opened, reopened, synchronize]
+  workflow_dispatch:
 
 permissions:
   contents: write
   pull-requests: write
+  # statusCheckRollup is denied without checks: read
+  checks: read
+
+concurrency:
+  group: dependabot-auto-merge
+  cancel-in-progress: false
 
 jobs:
-  enable-auto-merge:
-    if: github.event.pull_request.user.login == 'dependabot[bot]'
+  merge:
+    if: >-
+      github.event_name != 'workflow_run' ||
+      (
+        github.event.workflow_run.conclusion == 'success' &&
+        github.event.workflow_run.head_repository.id == github.event.repository.id &&
+        github.event.workflow_run.actor.login == 'dependabot[bot]' &&
+        startsWith(github.event.workflow_run.head_branch, 'dependabot/')
+      )
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
-      - name: Queue merge after required CI checks pass
+      - name: Squash-merge green Dependabot pull requests
         env:
           GH_TOKEN: ${{ github.token }}
-          PR_URL: ${{ github.event.pull_request.html_url }}
-        run: gh pr merge --auto --squash "$PR_URL"
+          REPO: ${{ github.repository }}
+        run: |
+          set -uo pipefail
+
+          if ! numbers=$(gh pr list \
+            --repo "$REPO" \
+            --base main \
+            --state open \
+            --author "app/dependabot" \
+            --limit 100 \
+            --json number,author,isDraft \
+            --jq '.[] | select((.author.login == "app/dependabot" or .author.login == "dependabot[bot]") and .isDraft == false) | .number'); then
+            echo "Could not list Dependabot pull requests" >&2
+            exit 1
+          fi
+
+          if [ -z "$numbers" ]; then
+            echo "No open Dependabot pull requests"
+            exit 0
+          fi
+
+          failed=0
+          for number in $numbers; do
+            if ! decision=$(gh pr view "$number" --repo "$REPO" \
+              --json mergeable,state,statusCheckRollup,author,isDraft,headRefOid \
+              --jq '
+                def ci: (.statusCheckRollup // []) | map(select(.name == "CI"));
+                if (.author.login != "app/dependabot" and .author.login != "dependabot[bot]") or .isDraft or .state != "OPEN" then
+                  "skip not a Dependabot pull request"
+                elif (ci | length) == 0 then
+                  "skip CI has not finished"
+                elif any(ci[]; .status != "COMPLETED" or .conclusion == null) then
+                  "skip CI is still running"
+                elif any(ci[]; .conclusion != "SUCCESS") then
+                  "skip red " + (ci | map(select(.conclusion != "SUCCESS") | "\(.name)=\(.conclusion)") | join(","))
+                elif .mergeable == "CONFLICTING" then
+                  "skip conflicts with main"
+                else
+                  "merge " + .headRefOid
+                end
+              '); then
+              echo "#$number: could not read pull request" >&2
+              failed=1
+              continue
+            fi
+
+            case "$decision" in
+              merge\ *)
+                sha=${decision#merge }
+                echo "#$number CI is green; squash-merging $sha"
+                if output=$(gh pr merge "$number" --repo "$REPO" --squash --match-head-commit "$sha" 2>&1); then
+                  printf '%s\n' "$output"
+                else
+                  printf '%s\n' "$output" >&2
+                  state=$(gh pr view "$number" --repo "$REPO" --json state --jq .state || echo "UNKNOWN")
+                  if [ "$state" = "MERGED" ]; then
+                    echo "#$number is already merged"
+                  else
+                    echo "#$number failed to merge" >&2
+                    failed=1
+                  fi
+                fi
+                ;;
+              *)
+                echo "#$number: $decision"
+                ;;
+            esac
+          done
+
+          exit "$failed"
